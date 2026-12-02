@@ -38,12 +38,12 @@ Start with a card or two and a few offers, then check them on the bank's site be
 
 ### Known limits
 
-- **Chase is the only issuer verified end to end** (listing offers and **Copy added**). The Amex and Citi code is included but hasn't been tested against real accounts, so expect rough edges there.
-- **Amex business accounts don't work.** The extension reads your card list from data Amex's personal-account site saves in the browser; the business site doesn't save it, and the offers request is rejected (HTTP 401) when given a card id taken from the page address. I haven't been able to confirm whether personal Amex accounts work.
+- **Chase is the only issuer verified end to end** (listing offers and **Copy added**). Amex is tested on an Amex Business Platinum account only: the card list and the eligible-offer list load (about 100 offers), but adding is currently blocked by Amex's rate limiting (see below). Personal Amex accounts and Citi are untested, so expect rough edges there.
+- **Amex rate-limits adds.** Amex answers with HTTP 429 after a short burst of adds, and that response has no CORS headers, so the browser reports it as `Failed to fetch` instead of a status. CardPointers sees the same limit. The extension treats that error as a rate limit, waits 60 seconds and retries the offer once. If you get locked out, wait 10-15 minutes before trying again.
 
 ### What to expect
 
-- Adds are paced to avoid rate limits. If the issuer returns a 429, the extension waits and retries that offer once.
+- Adds are paced to avoid rate limits. Chase and Citi go quickly; Amex adds are slow on purpose (1-2 seconds each, a 10-second pause every 25), so 100 offers take a few minutes. If the issuer returns a 429, the extension waits and retries that offer once.
 - It stops by itself after 3 failures in a row.
 - An Amex offer that is already on another card counts as added.
 - If a row shows an ID instead of a merchant name, open DevTools (Cmd+Option+J) and look for
