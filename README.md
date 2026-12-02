@@ -36,6 +36,11 @@ Tested on Chase. Amex and Citi use the same button, but field names for expiry a
 
 Start with a card or two and a few offers, then check them on the bank's site before running the whole list.
 
+### Known limits
+
+- **Chase is the only issuer verified end to end** (listing offers and **Copy added**). The Amex and Citi code is included but hasn't been tested against real accounts, so expect rough edges there.
+- **Amex business accounts don't work.** The extension reads your card list from data Amex's personal-account site saves in the browser; the business site doesn't save it, and the offers request is rejected (HTTP 401) when given a card id taken from the page address. I haven't been able to confirm whether personal Amex accounts work.
+
 ### What to expect
 
 - Adds are paced to avoid rate limits. If the issuer returns a 429, the extension waits and retries that offer once.

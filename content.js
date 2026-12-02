@@ -33,7 +33,20 @@
       if (!o || typeof o !== "object" || depth > 4) return;
       for (const [k, v] of Object.entries(o)) {
         if (re.test(k)) {
-          const t = strip(Array.isArray(v) ? v.filter((x) => typeof x === "string").join(" ") : typeof v === "string" || typeof v === "number" ? String(v) : "");
+          let t = "";
+          if (v && typeof v === "object" && !Array.isArray(v)) {
+            // e.g. Amex's terms / expiration objects: take the longest text inside
+            const leaves = [];
+            const gather = (x, d) => {
+              if (d > 3 || !x) return;
+              if (typeof x === "string") leaves.push(x);
+              else if (typeof x === "object") Object.values(x).forEach((y) => gather(y, d + 1));
+            };
+            gather(v, 0);
+            t = strip(leaves.sort((a, b) => b.length - a.length)[0] || "");
+          } else {
+            t = strip(Array.isArray(v) ? v.filter((x) => typeof x === "string").join(" ") : typeof v === "string" || typeof v === "number" ? String(v) : "");
+          }
           if (t && !isCode(t) && t.length > best.length) best = t;
         }
         if (v && typeof v === "object") walk(v, depth + 1);
@@ -53,37 +66,188 @@
   // ---------------------------------------------------------------- AMEX
   const amex = {
     name: "American Express",
-    delay: [200, 300],       // same cadence CardPointers uses
+    delay: [1000, 2000],     // Amex rate-limits (429) at ~200-300ms per add, so go slower
     concurrency: 1,
-    pauseEvery: 100,         // longer breather after every 100 requests
-    pauseMs: 3000,
+    pauseEvery: 25,          // longer breather after every 25 requests
+    pauseMs: 10000,
     async cards() {
       let products;
       try {
         products = JSON.parse(localStorage.getItem("products") || "null");
       } catch (_) {}
-      if (!Array.isArray(products)) throw new Error("Amex card list not found. Open amex.com's offers page first, then retry.");
-      return products
-        .filter((p) => {
-          const st = Array.isArray(p.status) ? p.status[0] : p.status;
-          return st !== "Canceled" && (p.lineOfBusiness === "CONSUMER" || p.lineOfBusiness === "COMPANY_CARD");
-        })
-        .map((p) => ({ id: p.id, name: p.description || p.name || p.id, locale: p.locale }));
+      if (Array.isArray(products)) {
+        return products
+          .filter((p) => {
+            const st = Array.isArray(p.status) ? p.status[0] : p.status;
+            return st !== "Canceled" && (p.lineOfBusiness === "CONSUMER" || p.lineOfBusiness === "COMPANY_CARD");
+          })
+          .map((p) => ({ id: p.id, name: p.description || p.name || p.id, locale: p.locale }));
+      }
+      // Business accounts don't save `products`. Their Offers pages link to each card's offers
+      // with ?opaqueAccountId=<id>, which is the id the offers API expects.
+      const ids = new Set();
+      const take = (u) => {
+        try {
+          const id = new URL(u, location.href).searchParams.get("opaqueAccountId");
+          if (id && /^[A-Za-z0-9_-]{8,64}$/.test(id)) ids.add(id);
+        } catch (_) {}
+      };
+      take(location.href);
+      document.querySelectorAll('a[href*="opaqueAccountId="]').forEach((a) => take(a.href));
+      // Also the ids Amex's own page sent in its own requests (noted by id-sniffer.js).
+      try {
+        for (const id of JSON.parse(document.documentElement.getAttribute("data-offer-adder-ids") || "[]")) {
+          if (/^[A-Za-z0-9_-]{8,64}$/.test(id)) ids.add(id);
+        }
+      } catch (_) {}
+      if (!ids.size) {
+        throw new Error("Amex card list not found. Reload the Amex page (so the extension can see its requests), wait for it to finish loading, then retry.");
+      }
+      log("amex: card ids from page links:", ids.size);
+      return [...ids].map((id, i) => ({ id, name: ids.size > 1 ? `Amex card ${i + 1} (…${id.slice(-4)})` : `Amex card (…${id.slice(-4)})`, locale: "en-US" }));
+    },
+    async hubCall(card, page, requestType) {
+      return fetch("https://functions.americanexpress.com/ReadOffersHubPresentation.web.v1", {
+        method: "POST",
+        headers: {
+          accept: "application/json",
+          "ce-source": "WEB",
+          "content-type": "application/json",
+          "one-data-correlation-id": crypto.randomUUID(),
+        },
+        credentials: "include",
+        body: JSON.stringify({
+          accountNumberProxy: card.id,
+          locale: card.locale || "en-US",
+          offerPage: "page" + page,
+          requestType,
+        }),
+      });
+    },
+    async addedOffers(card) {
+      const out = new Map();
+      for (let page = 1; page <= 20; page++) {
+        const res = await this.hubCall(card, page, "ADDEDTOCARD_LANDING");
+        if (!res.ok) {
+          if (page === 1) throw new Error("Amex added-offers request failed: " + res.status);
+          break;
+        }
+        const j = await res.json();
+        const list = j?.addedToCardViewAll?.offersList?.["page" + page] || [];
+        // Shape-only note for the panel when nothing comes back (no values).
+        this.lastNote = `added view page${page}: HTTP ${res.status}, ${Array.isArray(list) ? list.length : "?"} items, top-level keys: ${Object.keys(j || {}).slice(0, 12).join(",") || "(none)"}`;
+        if (!Array.isArray(list) || !list.length) break;
+        let fresh = 0;
+        for (const o of list) {
+          const id = o?.offerId || o?.id;
+          if (!id || out.has(id)) continue;
+          fresh++;
+          out.set(id, {
+            key: id,
+            title: o.title || o.name || o.merchantName || id,
+            detail: strip(o.shortDescription || o.longDescription || o.description || ""),
+            raw: o,
+          });
+        }
+        if (!fresh) break;
+        await sleep(400);
+      }
+      const counts = {};
+      for (const o of out.values()) {
+        const e = o.raw?.enrollmentDetails || {};
+        const k = Object.entries(e).filter(([, v]) => typeof v === "string" && v.length < 30).map(([kk, v]) => kk + "=" + v).join(",") || "(no enrollmentDetails)";
+        counts[k] = (counts[k] || 0) + 1;
+      }
+      log("amex added view: " + out.size + " offers; enrollment status counts:", JSON.stringify(counts));
+      return [...out.values()];
+    },
+    async listOffers(card, statuses) {
+      const d = new Date();
+      const off = -d.getTimezoneOffset();
+      const p2 = (n) => String(Math.abs(n)).padStart(2, "0");
+      const userOffset = `${off >= 0 ? "+" : "-"}${p2(Math.floor(Math.abs(off) / 60))}:${p2(Math.abs(off) % 60)}`;
+      const res = await fetch("https://functions.americanexpress.com/ReadCardAccountOffersList.v1", {
+        method: "POST",
+        headers: { accept: "application/json", "ce-source": "WEB", "content-type": "application/json", "one-data-correlation-id": crypto.randomUUID() },
+        credentials: "include",
+        body: JSON.stringify({
+          accountNumberProxy: card.id,
+          locale: card.locale || "en-US",
+          // No `source` / `typeOf` filter: with them Amex returns only 7 of the ~100 eligible offers.
+          status: statuses,
+          offerRequestType: "LIST",
+          userOffset,
+        }),
+      });
+      if (!res.ok) throw new Error("Amex offers list request failed: " + res.status);
+      const j = await res.json();
+      return { offers: Array.isArray(j?.offers) ? j.offers : [], count: j?.count };
+    },
+    // TEMPORARY diagnostic: read-only. Tries request variants and reports shape-only results (counts, key names).
+    async probe(card) {
+      const hdr = () => ({ accept: "application/json", "ce-source": "WEB", "content-type": "application/json", "one-data-correlation-id": crypto.randomUUID() });
+      const base = { accountNumberProxy: card.id, locale: card.locale || "en-US", source: "STANDARD", typeOf: "MERCHANT", status: ["ELIGIBLE"], offerRequestType: "LIST", userOffset: "-06:00" };
+      const without = (...ks) => { const b = { ...base }; ks.forEach((k) => delete b[k]); return b; };
+      const lens = (o) => { const out = []; const walk = (x, p, d) => { if (!x || typeof x !== "object" || d > 6 || out.length > 12) return; if (Array.isArray(x)) { if (x.length) out.push(`${p}[${x.length}]`); return; } for (const k of Object.keys(x).slice(0, 60)) walk(x[k], p + "." + k, d + 1); }; walk(o, "", 0); return out.join(" ") || "(no lists)"; };
+      const tries = [
+        ["list ELIGIBLE typeOf=MERCHANT (current)", "ReadCardAccountOffersList.v1", base],
+        ["list ELIGIBLE no typeOf", "ReadCardAccountOffersList.v1", without("typeOf")],
+        ["list ELIGIBLE no typeOf no source", "ReadCardAccountOffersList.v1", without("typeOf", "source")],
+        ["list no status filter", "ReadCardAccountOffersList.v1", without("status")],
+        ["list ELIGIBLE typeOf=ALL", "ReadCardAccountOffersList.v1", { ...base, typeOf: "ALL" }],
+        ["hub OFFERSHUB_LANDING page1", "ReadOffersHubPresentation.web.v1", { accountNumberProxy: card.id, locale: card.locale || "en-US", offerPage: "page1", requestType: "OFFERSHUB_LANDING" }],
+        ["hub OFFERSHUB_LANDING page2", "ReadOffersHubPresentation.web.v1", { accountNumberProxy: card.id, locale: card.locale || "en-US", offerPage: "page2", requestType: "OFFERSHUB_LANDING" }],
+        ["hub ALLOFFERS_LANDING page1", "ReadOffersHubPresentation.web.v1", { accountNumberProxy: card.id, locale: card.locale || "en-US", offerPage: "page1", requestType: "ALLOFFERS_LANDING" }],
+        ["hub AVAILABLE_LANDING page1", "ReadOffersHubPresentation.web.v1", { accountNumberProxy: card.id, locale: card.locale || "en-US", offerPage: "page1", requestType: "AVAILABLE_LANDING" }],
+      ];
+      const lines = [];
+      for (const [label, fn, body] of tries) {
+        try {
+          const res = await fetch("https://functions.americanexpress.com/" + fn, { method: "POST", headers: hdr(), credentials: "include", body: JSON.stringify(body) });
+          let desc = "";
+          if (res.ok) { const j = await res.json(); desc = (j && j.count ? "count=" + JSON.stringify(j.count) + " " : "") + lens(j); }
+          lines.push(`${label}: HTTP ${res.status} ${desc}`);
+        } catch (e) { lines.push(`${label}: error ${String(e).slice(0, 60)}`); }
+        await sleep(300);
+      }
+      return lines;
     },
     async offers(card, wantAdded = false) {
+      if (wantAdded) {
+        try {
+          const added = await this.addedOffers(card);
+          if (added.length) return added;
+        } catch (e) {
+          log("amex: added view failed, falling back:", String(e));
+        }
+      } else {
+        // Available offers: the account's offer list (works for business accounts), topped up from the hub view.
+        const out = new Map();
+        try {
+          const { offers, count } = await this.listOffers(card, ["ELIGIBLE"]);
+          for (const o of offers) {
+            if (!o?.id || out.has(o.id) || (o.status && o.status !== "ELIGIBLE")) continue;
+            out.set(o.id, { key: o.id, title: o.name || o.id, detail: strip(o.short_description || o.long_description || ""), raw: o });
+          }
+          log("amex list API: eligible returned " + out.size + ", count says", JSON.stringify(count));
+        } catch (e) {
+          log("amex list API failed:", String(e));
+        }
+        try {
+          const before = out.size;
+          for (const o of await this.hubAvailable(card)) if (!out.has(o.key)) out.set(o.key, o);
+          log("amex hub view added " + (out.size - before) + " more");
+        } catch (e) {
+          log("amex hub view failed:", String(e));
+        }
+        return [...out.values()];
+      }
+      return this.hubAvailable(card, wantAdded);
+    },
+    async hubAvailable(card, wantAdded = false) {
       const out = new Map();
       for (let page = 1; page <= 10; page++) {
-        const res = await fetch("https://functions.americanexpress.com/ReadOffersHubPresentation.web.v1", {
-          method: "POST",
-          headers: { accept: "application/json", "ce-source": "WEB", "content-type": "application/json" },
-          credentials: "include",
-          body: JSON.stringify({
-            accountNumberProxy: card.id,
-            locale: card.locale || "en-US",
-            offerPage: "page" + page,
-            requestType: "OFFERSHUB_LANDING",
-          }),
-        });
+        const res = await this.hubCall(card, page, "OFFERSHUB_LANDING");
         if (!res.ok) {
           if (page === 1) throw new Error("Amex offers request failed: " + res.status);
           break;
@@ -117,18 +281,25 @@
       const stamp =
         `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}T` +
         `${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}${userOffset}`;
-      const res = await fetch("https://functions.americanexpress.com/CreateCardAccountOfferEnrollment.v1", {
-        method: "POST",
-        headers: { "content-type": "application/json", accept: "application/json", "ce-source": "offers.enroll" },
-        credentials: "include",
-        body: JSON.stringify({
-          accountNumberProxy: card.id,
-          identifier: offer.key,
-          locale: card.locale || "en-US",
-          requestDateTimeWithOffset: stamp,
-          userOffset,
-        }),
-      });
+      let res;
+      try {
+        res = await fetch("https://functions.americanexpress.com/CreateCardAccountOfferEnrollment.v1", {
+          method: "POST",
+          headers: { "content-type": "application/json", accept: "application/json", "ce-source": "offers.enroll" },
+          credentials: "include",
+          body: JSON.stringify({
+            accountNumberProxy: card.id,
+            identifier: offer.key,
+            locale: card.locale || "en-US",
+            requestDateTimeWithOffset: stamp,
+            userOffset,
+          }),
+        });
+      } catch (e) {
+        // Amex's 429 carries no CORS headers, so the browser reports it as "Failed to fetch" with no status.
+        // Treat a network-level failure as rate limiting and back off for a long while.
+        return { ok: false, status: 429, retry: true, retryAfterMs: 60000, note: "rate limited (blocked response)" };
+      }
       let j = null;
       try { j = await res.json(); } catch (_) {}
       const enrolled = j && j.isEnrolled && String(j.isEnrolled).toLowerCase() !== "false";
@@ -352,7 +523,7 @@
       <div class="bar"><label><input type="checkbox" class="all"> Select all</label><span class="count"></span></div>
       <div class="list"></div>
       <textarea class="out" readonly hidden aria-label="Copied offers"></textarea>
-      <footer><span class="status"></span><button class="copy" title="Copy every offer already added to the selected card(s)">Copy added</button><button class="go" disabled>Add selected</button></footer>
+      <footer><span class="status"></span><button class="diag" title="TEMPORARY: show the offers requests Amex's page has made (no personal values)">Diag</button><button class="copy" title="Copy every offer already added to the selected card(s)">Copy added</button><button class="go" disabled>Add selected</button></footer>
     </div>`;
   const $ = (s) => root.querySelector(s);
   const fab = $(".fab"), panel = $(".panel"), sel = $("select"), list = $(".list");
@@ -505,6 +676,7 @@
       } catch (_) {}
     }
     copyBtn.disabled = false;
+    if (!total && adapter.lastNote) errors.push(adapter.lastNote + ` | cards in dropdown: ${cards.length}`);
     if (copied) {
       out.hidden = true;
       setStatus(errors.length ? errors.join(" | ") : `Copied ${total} added offers to clipboard.`);
@@ -525,6 +697,7 @@
     go.disabled = false;
     all.disabled = sel.disabled = true;
     let done = 0, failed = 0, streak = 0, next = 0, sent = 0, pauseUntil = 0, tripped = false;
+    let lastFail = "";
 
     const worker = async () => {
       while (!stop && !tripped) {
@@ -543,11 +716,12 @@
           try { r = await adapter.add(o.card, o); } catch (e) { r = { ok: false, status: 0 }; }
         }
         o.statusEl.className = "st " + (r.ok ? "ok" : "bad");
-        o.statusEl.textContent = r.ok ? "added" : "failed " + (r.status || "");
+        o.statusEl.textContent = r.ok ? "added" : "failed " + (r.status || "") + (r.note ? " " + r.note : "");
+        if (!r.ok) lastFail = `HTTP ${r.status || "?"}${r.note ? " " + r.note : ""}`;
         log("add", o.card.name, o.title, r);
         if (r.ok) { done++; streak = 0; } else { failed++; streak++; }
         setStatus(`${done} added, ${failed} failed of ${picks.length}`);
-        if (streak >= 3) { tripped = true; setStatus(`Stopped after 3 failures in a row. ${done} added.`); return; }
+        if (streak >= 3) { tripped = true; setStatus(`Stopped after 3 failures in a row (last: ${lastFail}). ${done} added.`); return; }
         sent++;
         if (adapter.pauseEvery && sent % adapter.pauseEvery === 0) await sleep(adapter.pauseMs + jitter(50, 150));
         await sleep(jitter(...adapter.delay));
@@ -569,6 +743,36 @@
   $(".x").addEventListener("click", () => panel.classList.remove("open"));
   sel.addEventListener("change", loadOffers);
   copyBtn.addEventListener("click", copyAdded);
+  // TEMPORARY diagnostic: show request shapes recorded by id-sniffer.js (settings words + list sizes only).
+  const diagBtn = $(".diag");
+  let diagReady = false;
+  diagBtn.addEventListener("click", async () => {
+    if (diagReady) {
+      // Fresh click = fresh permission to write the clipboard.
+      let ok = false;
+      try { await navigator.clipboard.writeText(out.value); ok = true; } catch (_) {}
+      if (!ok) { try { out.focus(); out.select(); ok = document.execCommand("copy"); } catch (_) {} }
+      setStatus(ok ? "Copied. Paste it into the chat with Cmd+V." : "Copy blocked: click in the box, press Cmd+A then Cmd+C.");
+      return;
+    }
+    diagBtn.disabled = true;
+    let probeLines = [];
+    if (adapter.probe) {
+      setStatus("Probing Amex request variants (about 10 seconds)…");
+      try { probeLines = await adapter.probe(selectedCards().filter(Boolean)[0]); } catch (e) { probeLines = ["probe failed: " + String(e).slice(0, 80)]; }
+    }
+    let lines = [];
+    try { lines = JSON.parse(document.documentElement.getAttribute("data-offer-adder-watch") || "[]"); } catch (_) {}
+    lines = lines.filter((l) => !/qualtrics|ReadScriptRegistry|\/chats\/|aexp-static|prodregistry|adtrafficquality|one-nav|ReadUserSession|\.css|\.js\b|\.json/.test(l));
+    lines = ["=== DIAG v4 " + new Date().toISOString().slice(11, 19) + " ===", ...probeLines, "---- page requests ----", ...lines];
+    out.style.height = "260px";
+    out.hidden = false;
+    out.value = lines.join("\n");
+    diagBtn.disabled = false;
+    diagBtn.textContent = "Copy results";
+    diagReady = true;
+    setStatus("Done. Click Copy results, then paste into the chat.");
+  });
   all.addEventListener("change", () => {
     checks().forEach((c) => (c.checked = all.checked));
     refreshCount();

@@ -12,8 +12,20 @@
         "https://*.chase.com/*",
         "https://online.citi.com/*"
       ],
-      "js": ["content.js"],
+      "js": [
+        "content.js"
+      ],
       "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://global.americanexpress.com/*"
+      ],
+      "js": [
+        "id-sniffer.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
     }
   ]
 }
